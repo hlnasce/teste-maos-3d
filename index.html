@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Teste bilateral 3D</title>
+  <title>Interação com esfera 3D</title>
 
   <style>
     * {
@@ -30,6 +30,7 @@
     #video {
       z-index: 0;
       object-fit: cover;
+      transform: scaleX(-1);
     }
 
     #scene {
@@ -76,7 +77,7 @@
       Sensibilidade da pinça:
       <input id="pinchSensitivity" type="range" min="0.20" max="0.60" step="0.01" value="0.35">
     </div>
-    <div id="message">Mostre as duas mãos para a câmera.</div>
+    <div id="message">Mostre uma palma aberta para levantar a esfera.</div>
   </div>
 
   <script type="module">
@@ -136,7 +137,8 @@
     let handLandmarker = null;
     let lastVideoTime = -1;
     let currentHands = [];
-    let isHeld = false;
+    let isHeldByPinches = false;
+    let isHeldByPalm = false;
     let lastMessage = "";
     let lastReleaseTime = 0;
     let initialHandDistance = null;
@@ -146,6 +148,7 @@
     const movementSmoothing = 0.3;
     const minSphereScale = 0.45;
     const maxSphereScale = 2.2;
+    const palmLiftOffsetPixels = 90;
 
     function setMessage(text) {
       if (lastMessage !== text) {
@@ -174,6 +177,8 @@
       return Math.hypot(a.x - b.x, a.y - b.y);
     }
 
+    // A imagem da câmera está espelhada; os pontos também são invertidos
+    // para permanecerem alinhados com a imagem.
     function videoPointToScreen(point) {
       const videoWidth = video.videoWidth;
       const videoHeight = video.videoHeight;
@@ -182,7 +187,7 @@
 
       if (!videoWidth || !videoHeight) {
         return {
-          x: point.x * screenWidth,
+          x: (1 - point.x) * screenWidth,
           y: point.y * screenHeight
         };
       }
@@ -198,13 +203,12 @@
       const offsetY = (screenHeight - renderedHeight) / 2;
 
       return {
-        x: point.x * renderedWidth + offsetX,
+        x: (1 - point.x) * renderedWidth + offsetX,
         y: point.y * renderedHeight + offsetY
       };
     }
 
     function screenPointToWorld(screenPoint) {
-      // Mantém o eixo horizontal sem inversão.
       const ndcX = (screenPoint.x / window.innerWidth) * 2 - 1;
       const ndcY = 1 - (screenPoint.y / window.innerHeight) * 2;
 
@@ -233,6 +237,20 @@
       );
     }
 
+    function isOpenPalm(landmarks) {
+      const wrist = landmarks[0];
+      const palmSize = Math.max(distance(landmarks[0], landmarks[9]), 0.001);
+      const fingertipIndices = [8, 12, 16, 20];
+
+      // Considera a mão aberta se pelo menos três dedos estiverem
+      // suficientemente afastados do pulso, em relação ao tamanho da palma.
+      const extendedFingers = fingertipIndices.filter(index => {
+        return distance(landmarks[index], wrist) / palmSize > 1.35;
+      }).length;
+
+      return extendedFingers >= 3;
+    }
+
     function drawHands(result) {
       const width = window.innerWidth;
       const height = window.innerHeight;
@@ -249,6 +267,7 @@
       landmarksList.forEach((landmarks, handIndex) => {
         const label =
           handednesses[handIndex]?.[0]?.categoryName || "Unknown";
+
         const isLeft = label.toLowerCase() === "left";
         const color = isLeft ? "#42e6a4" : "#ffca55";
 
@@ -257,11 +276,21 @@
         const palmSize = Math.max(distance(landmarks[0], landmarks[9]), 0.001);
         const pinchRatio = distance(thumbTip, indexTip) / palmSize;
         const pinching = pinchRatio < Number(pinchSensitivity.value);
+        const openPalm = isOpenPalm(landmarks);
         const center = getHandCenter(landmarks);
 
-        currentHands.push({ label, center, pinching });
+        currentHands.push({
+          label,
+          landmarks,
+          center,
+          pinching,
+          openPalm
+        });
 
-        const handState = pinching ? "detectada — pinça" : "detectada";
+        let handState = "detectada";
+        if (pinching) handState = "detectada — pinça";
+        else if (openPalm) handState = "detectada — palma aberta";
+
         if (isLeft) leftState = handState;
         else rightState = handState;
 
@@ -276,15 +305,17 @@
           drawing.fill();
         }
 
-        for (const point of [thumbTip, indexTip]) {
-          const screen = videoPointToScreen(point);
-          drawing.beginPath();
-          drawing.arc(screen.x, screen.y, 9, 0, Math.PI * 2);
-          drawing.stroke();
-        }
-
         const thumbScreen = videoPointToScreen(thumbTip);
         const indexScreen = videoPointToScreen(indexTip);
+
+        drawing.beginPath();
+        drawing.arc(thumbScreen.x, thumbScreen.y, 9, 0, Math.PI * 2);
+        drawing.stroke();
+
+        drawing.beginPath();
+        drawing.arc(indexScreen.x, indexScreen.y, 9, 0, Math.PI * 2);
+        drawing.stroke();
+
         drawing.beginPath();
         drawing.moveTo(thumbScreen.x, thumbScreen.y);
         drawing.lineTo(indexScreen.x, indexScreen.y);
@@ -293,11 +324,14 @@
         const centerScreen = videoPointToScreen(center);
         drawing.font = "16px system-ui";
         drawing.fillStyle = color;
-        drawing.fillText(
-          pinching ? `${label}: pinça` : label,
-          centerScreen.x + 10,
-          centerScreen.y
-        );
+
+        const handText = openPalm
+          ? `${label}: palma aberta`
+          : pinching
+            ? `${label}: pinça`
+            : label;
+
+        drawing.fillText(handText, centerScreen.x + 10, centerScreen.y);
       });
 
       leftStatus.textContent = leftState;
@@ -344,87 +378,121 @@
     }
 
     function releaseSphere() {
-      isHeld = false;
+      isHeldByPinches = false;
+      isHeldByPalm = false;
       initialHandDistance = null;
       lastReleaseTime = performance.now();
       interactionStatus.textContent = "objeto livre";
-      setMessage("Objeto liberado!");
+      setMessage("Objeto liberado.");
+    }
+
+    function moveSphereToPalm(hand) {
+      const palmScreen = videoPointToScreen(hand.center);
+
+      // Posiciona a esfera visualmente acima do centro da palma.
+      const sphereScreen = {
+        x: palmScreen.x,
+        y: palmScreen.y - palmLiftOffsetPixels
+      };
+
+      targetPosition.copy(screenPointToWorld(sphereScreen));
+      sphere.position.lerp(targetPosition, movementSmoothing);
     }
 
     function updateInteraction() {
       const pair = findPair();
 
-      if (!pair) {
-        if (isHeld) releaseSphere();
-
-        interactionStatus.textContent = "aguardando duas mãos";
-        if (performance.now() - lastReleaseTime > 1200) {
-          setMessage("Mostre as duas mãos.");
+      // O controle por duas pinças tem prioridade se as duas mãos estiverem
+      // fazendo pinça.
+      if (pair && pair.left.pinching && pair.right.pinching) {
+        if (isHeldByPalm) {
+          isHeldByPalm = false;
         }
-        return;
-      }
 
-      if (isHeld) {
-        if (!pair.left.pinching || !pair.right.pinching) {
-          releaseSphere();
+        if (!isHeldByPinches && pairIsOnOppositeSides(pair)) {
+          isHeldByPinches = true;
+
+          const leftScreen = videoPointToScreen(pair.left.center);
+          const rightScreen = videoPointToScreen(pair.right.center);
+
+          initialHandDistance = Math.hypot(
+            rightScreen.x - leftScreen.x,
+            rightScreen.y - leftScreen.y
+          );
+          initialSphereScale = sphere.scale.x;
+        }
+
+        if (isHeldByPinches) {
+          const midpoint = {
+            x: (pair.left.center.x + pair.right.center.x) / 2,
+            y: (pair.left.center.y + pair.right.center.y) / 2
+          };
+
+          targetPosition.copy(
+            screenPointToWorld(videoPointToScreen(midpoint))
+          );
+          sphere.position.lerp(targetPosition, movementSmoothing);
+
+          const leftScreen = videoPointToScreen(pair.left.center);
+          const rightScreen = videoPointToScreen(pair.right.center);
+          const currentHandDistance = Math.hypot(
+            rightScreen.x - leftScreen.x,
+            rightScreen.y - leftScreen.y
+          );
+
+          if (initialHandDistance && initialHandDistance > 0) {
+            const scaleRatio = currentHandDistance / initialHandDistance;
+            const newScale = THREE.MathUtils.clamp(
+              initialSphereScale * scaleRatio,
+              minSphereScale,
+              maxSphereScale
+            );
+            sphere.scale.setScalar(newScale);
+          }
+
+          interactionStatus.textContent = "objeto segurado com duas pinças";
+          setMessage("Afaste ou aproxime as mãos para redimensionar.");
           return;
         }
 
-        const midpoint = {
-          x: (pair.left.center.x + pair.right.center.x) / 2,
-          y: (pair.left.center.y + pair.right.center.y) / 2
-        };
-
-        targetPosition.copy(
-          screenPointToWorld(videoPointToScreen(midpoint))
-        );
-        sphere.position.lerp(targetPosition, movementSmoothing);
-
-        const leftScreen = videoPointToScreen(pair.left.center);
-        const rightScreen = videoPointToScreen(pair.right.center);
-        const currentHandDistance = Math.hypot(
-          rightScreen.x - leftScreen.x,
-          rightScreen.y - leftScreen.y
-        );
-
-        if (initialHandDistance && initialHandDistance > 0) {
-          const scaleRatio = currentHandDistance / initialHandDistance;
-          const newScale = THREE.MathUtils.clamp(
-            initialSphereScale * scaleRatio,
-            minSphereScale,
-            maxSphereScale
-          );
-          sphere.scale.setScalar(newScale);
-        }
-
-        interactionStatus.textContent = "objeto segurado";
-        setMessage("Objeto segurado: afaste ou aproxime as mãos para redimensionar.");
-        return;
-      }
-
-      if (!pair.left.pinching || !pair.right.pinching) {
-        interactionStatus.textContent = "objeto livre";
-        setMessage("Faça pinça com as duas mãos para pegar.");
-        return;
-      }
-
-      if (pairIsOnOppositeSides(pair)) {
-        isHeld = true;
-
-        const leftScreen = videoPointToScreen(pair.left.center);
-        const rightScreen = videoPointToScreen(pair.right.center);
-        initialHandDistance = Math.hypot(
-          rightScreen.x - leftScreen.x,
-          rightScreen.y - leftScreen.y
-        );
-        initialSphereScale = sphere.scale.x;
-
-        interactionStatus.textContent = "objeto segurado";
-        setMessage("Objeto segurado: afaste ou aproxime as mãos para redimensionar.");
-      } else {
         interactionStatus.textContent = "pinças detectadas";
-        setMessage("Aproxime as mãos do objeto, uma de cada lado.");
+        setMessage("Coloque as mãos em lados opostos da esfera.");
+        return;
       }
+
+      // Se estiver sendo segurada pelas pinças, solta quando qualquer
+      // uma das duas deixar de fazer pinça.
+      if (isHeldByPinches) {
+        releaseSphere();
+        return;
+      }
+
+      // Uma palma aberta pode levantar e acompanhar a esfera.
+      const openPalmHand = currentHands.find(hand => hand.openPalm);
+
+      if (openPalmHand) {
+        isHeldByPalm = true;
+        moveSphereToPalm(openPalmHand);
+        interactionStatus.textContent = "esfera levantada pela palma";
+        setMessage("Palma aberta detectada: mova a mão para carregar a esfera.");
+        return;
+      }
+
+      if (isHeldByPalm) {
+        releaseSphere();
+        return;
+      }
+
+      if (currentHands.length === 0) {
+        interactionStatus.textContent = "aguardando mão";
+        if (performance.now() - lastReleaseTime > 1200) {
+          setMessage("Mostre uma palma aberta para levantar a esfera.");
+        }
+        return;
+      }
+
+      interactionStatus.textContent = "objeto livre";
+      setMessage("Abra a palma para levantar ou faça duas pinças para pegar.");
     }
 
     async function processFrames() {
@@ -439,6 +507,7 @@
           video,
           performance.now()
         );
+
         drawHands(result);
       }
 
@@ -482,7 +551,7 @@
           minTrackingConfidence: 0.5
         });
 
-        setMessage("Modelo carregado. Aproxime as mãos da esfera.");
+        setMessage("Modelo carregado. Mostre uma palma aberta.");
         processFrames();
       } catch (error) {
         console.error(error);
@@ -494,7 +563,7 @@
     function animate() {
       requestAnimationFrame(animate);
 
-      if (!isHeld) {
+      if (!isHeldByPinches && !isHeldByPalm) {
         sphere.rotation.y += 0.008;
         sphere.rotation.x += 0.003;
       }
