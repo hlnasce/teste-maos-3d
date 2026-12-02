@@ -181,7 +181,10 @@
       const screenHeight = window.innerHeight;
 
       if (!videoWidth || !videoHeight) {
-        return { x: point.x * screenWidth, y: point.y * screenHeight };
+        return {
+          x: point.x * screenWidth,
+          y: point.y * screenHeight
+        };
       }
 
       const scale = Math.max(
@@ -201,7 +204,8 @@
     }
 
     function screenPointToWorld(screenPoint) {
-      const ndcX = (screenPoint.x / window.innerWidth) * 2 - 1;
+      // Inverte o eixo horizontal para corrigir o movimento espelhado.
+      const ndcX = 1 - (screenPoint.x / window.innerWidth) * 2;
       const ndcY = 1 - (screenPoint.y / window.innerHeight) * 2;
 
       const worldHeight =
