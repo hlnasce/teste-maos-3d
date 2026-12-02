@@ -204,8 +204,8 @@
     }
 
     function screenPointToWorld(screenPoint) {
-      // Inverte o eixo horizontal para corrigir o movimento espelhado.
-      const ndcX = 1 - (screenPoint.x / window.innerWidth) * 2;
+      // Mantém o eixo horizontal sem inversão.
+      const ndcX = (screenPoint.x / window.innerWidth) * 2 - 1;
       const ndcY = 1 - (screenPoint.y / window.innerHeight) * 2;
 
       const worldHeight =
