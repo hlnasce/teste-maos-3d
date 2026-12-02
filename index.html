@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teste bilateral 3D</title>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #080c16;
+      color: white;
+      font-family: system-ui, sans-serif;
+    }
+
+    #video,
+    #overlay,
+    #scene {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    #video {
+      z-index: 0;
+      object-fit: cover;
+    }
+
+    #scene {
+      z-index: 1;
+      pointer-events: none;
+    }
+
+    #overlay {
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    #status {
+      position: fixed;
+      z-index: 3;
+      top: 12px;
+      left: 12px;
+      max-width: calc(100vw - 24px);
+      padding: 12px;
+      border: 1px solid #ffffff30;
+      border-radius: 10px;
+      background: #101827dd;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    #status input {
+      width: 110px;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body>
+  <video id="video" autoplay playsinline muted></video>
+  <div id="scene"></div>
+  <canvas id="overlay"></canvas>
+
+  <div id="status">
+    <div>Câmera: <span id="cameraStatus">iniciando</span></div>
+    <div>Mão esquerda: <span id="leftStatus">não detectada</span></div>
+    <div>Mão direita: <span id="rightStatus">não detectada</span></div>
+    <div>Interação: <span id="interactionStatus">objeto livre</span></div>
+    <div>
+      Sensibilidade da pinça:
+      <input id="pinchSensitivity" type="range" min="0.20" max="0.60" step="0.01" value="0.35">
+    </div>
+    <div id="message">Mostre as duas mãos para a câmera.</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+    import {
+      FilesetResolver,
+      HandLandmarker
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const video = document.querySelector("#video");
+    const overlay = document.querySelector("#overlay");
+    const drawing = overlay.getContext("2d");
+
+    const cameraStatus = document.querySelector("#cameraStatus");
+    const leftStatus = document.querySelector("#leftStatus");
+    const rightStatus = document.querySelector("#rightStatus");
+    const interactionStatus = document.querySelector("#interactionStatus");
+    const message = document.querySelector("#message");
+    const pinchSensitivity = document.querySelector("#pinchSensitivity");
+
+    const scene = new THREE.Scene();
+
+    const camera3D = new THREE.PerspectiveCamera(
+      50,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      100
+    );
+    camera3D.position.z = 5;
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x000000, 0);
+    document.querySelector("#scene").appendChild(renderer.domElement);
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x17233d, 2));
+
+    const light = new THREE.DirectionalLight(0xffffff, 3);
+    light.position.set(-3, 4, 5);
+    scene.add(light);
+
+    const sphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.8, 48, 32),
+      new THREE.MeshPhysicalMaterial({
+        color: 0x087bff,
+        metalness: 0.25,
+        roughness: 0.2,
+        clearcoat: 0.8
+      })
+    );
+    scene.add(sphere);
+
+    let handLandmarker = null;
+    let lastVideoTime = -1;
+    let currentHands = [];
+    let isHeld = false;
+    let lastMessage = "";
+    let lastReleaseTime = 0;
+    let initialHandDistance = null;
+    let initialSphereScale = 1;
+
+    const targetPosition = new THREE.Vector3();
+    const movementSmoothing = 0.3;
+    const minSphereScale = 0.45;
+    const maxSphereScale = 2.2;
+
+    function setMessage(text) {
+      if (lastMessage !== text) {
+        message.textContent = text;
+        lastMessage = text;
+      }
+    }
+
+    function resize() {
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+
+      camera3D.aspect = width / height;
+      camera3D.updateProjectionMatrix();
+      renderer.setSize(width, height);
+
+      overlay.width = Math.round(width * pixelRatio);
+      overlay.height = Math.round(height * pixelRatio);
+      overlay.style.width = `${width}px`;
+      overlay.style.height = `${height}px`;
+      drawing.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    }
+
+    function distance(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function videoPointToScreen(point) {
+      const videoWidth = video.videoWidth;
+      const videoHeight = video.videoHeight;
+      const screenWidth = window.innerWidth;
+      const screenHeight = window.innerHeight;
+
+      if (!videoWidth || !videoHeight) {
+        return { x: point.x * screenWidth, y: point.y * screenHeight };
+      }
+
+      const scale = Math.max(
+        screenWidth / videoWidth,
+        screenHeight / videoHeight
+      );
+
+      const renderedWidth = videoWidth * scale;
+      const renderedHeight = videoHeight * scale;
+      const offsetX = (screenWidth - renderedWidth) / 2;
+      const offsetY = (screenHeight - renderedHeight) / 2;
+
+      return {
+        x: point.x * renderedWidth + offsetX,
+        y: point.y * renderedHeight + offsetY
+      };
+    }
+
+    function screenPointToWorld(screenPoint) {
+      const ndcX = (screenPoint.x / window.innerWidth) * 2 - 1;
+      const ndcY = 1 - (screenPoint.y / window.innerHeight) * 2;
+
+      const worldHeight =
+        2 * camera3D.position.z *
+        Math.tan(THREE.MathUtils.degToRad(camera3D.fov / 2));
+
+      const worldWidth = worldHeight * camera3D.aspect;
+
+      return new THREE.Vector3(
+        ndcX * worldWidth / 2,
+        ndcY * worldHeight / 2,
+        0
+      );
+    }
+
+    function getHandCenter(landmarks) {
+      const palmIndices = [0, 5, 9, 13, 17];
+
+      return palmIndices.reduce(
+        (sum, index) => ({
+          x: sum.x + landmarks[index].x / palmIndices.length,
+          y: sum.y + landmarks[index].y / palmIndices.length
+        }),
+        { x: 0, y: 0 }
+      );
+    }
+
+    function drawHands(result) {
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+
+      drawing.clearRect(0, 0, width, height);
+
+      const landmarksList = result.landmarks || [];
+      const handednesses = result.handednesses || [];
+      currentHands = [];
+
+      let leftState = "não detectada";
+      let rightState = "não detectada";
+
+      landmarksList.forEach((landmarks, handIndex) => {
+        const label =
+          handednesses[handIndex]?.[0]?.categoryName || "Unknown";
+        const isLeft = label.toLowerCase() === "left";
+        const color = isLeft ? "#42e6a4" : "#ffca55";
+
+        const thumbTip = landmarks[4];
+        const indexTip = landmarks[8];
+        const palmSize = Math.max(distance(landmarks[0], landmarks[9]), 0.001);
+        const pinchRatio = distance(thumbTip, indexTip) / palmSize;
+        const pinching = pinchRatio < Number(pinchSensitivity.value);
+        const center = getHandCenter(landmarks);
+
+        currentHands.push({ label, center, pinching });
+
+        const handState = pinching ? "detectada — pinça" : "detectada";
+        if (isLeft) leftState = handState;
+        else rightState = handState;
+
+        drawing.fillStyle = color;
+        drawing.strokeStyle = color;
+        drawing.lineWidth = 2;
+
+        for (const point of landmarks) {
+          const screen = videoPointToScreen(point);
+          drawing.beginPath();
+          drawing.arc(screen.x, screen.y, 4, 0, Math.PI * 2);
+          drawing.fill();
+        }
+
+        for (const point of [thumbTip, indexTip]) {
+          const screen = videoPointToScreen(point);
+          drawing.beginPath();
+          drawing.arc(screen.x, screen.y, 9, 0, Math.PI * 2);
+          drawing.stroke();
+        }
+
+        const thumbScreen = videoPointToScreen(thumbTip);
+        const indexScreen = videoPointToScreen(indexTip);
+        drawing.beginPath();
+        drawing.moveTo(thumbScreen.x, thumbScreen.y);
+        drawing.lineTo(indexScreen.x, indexScreen.y);
+        drawing.stroke();
+
+        const centerScreen = videoPointToScreen(center);
+        drawing.font = "16px system-ui";
+        drawing.fillStyle = color;
+        drawing.fillText(
+          pinching ? `${label}: pinça` : label,
+          centerScreen.x + 10,
+          centerScreen.y
+        );
+      });
+
+      leftStatus.textContent = leftState;
+      rightStatus.textContent = rightState;
+
+      updateInteraction();
+    }
+
+    function findPair() {
+      const left = currentHands.find(
+        hand => hand.label.toLowerCase() === "left"
+      );
+      const right = currentHands.find(
+        hand => hand.label.toLowerCase() === "right"
+      );
+
+      if (!left || !right) return null;
+      return { left, right };
+    }
+
+    function pairIsOnOppositeSides(pair) {
+      const leftScreen = videoPointToScreen(pair.left.center);
+      const rightScreen = videoPointToScreen(pair.right.center);
+      const sphereScreen = {
+        x: window.innerWidth / 2,
+        y: window.innerHeight / 2
+      };
+
+      const oppositeSides =
+        (leftScreen.x - sphereScreen.x) *
+        (rightScreen.x - sphereScreen.x) < 0;
+
+      const midpointX = (leftScreen.x + rightScreen.x) / 2;
+      const midpointY = (leftScreen.y + rightScreen.y) / 2;
+      const midpointDistance = Math.hypot(
+        midpointX - sphereScreen.x,
+        midpointY - sphereScreen.y
+      );
+
+      return oppositeSides && midpointDistance < Math.min(
+        window.innerWidth,
+        window.innerHeight
+      ) * 0.24;
+    }
+
+    function releaseSphere() {
+      isHeld = false;
+      initialHandDistance = null;
+      lastReleaseTime = performance.now();
+      interactionStatus.textContent = "objeto livre";
+      setMessage("Objeto liberado!");
+    }
+
+    function updateInteraction() {
+      const pair = findPair();
+
+      if (!pair) {
+        if (isHeld) releaseSphere();
+
+        interactionStatus.textContent = "aguardando duas mãos";
+        if (performance.now() - lastReleaseTime > 1200) {
+          setMessage("Mostre as duas mãos.");
+        }
+        return;
+      }
+
+      if (isHeld) {
+        if (!pair.left.pinching || !pair.right.pinching) {
+          releaseSphere();
+          return;
+        }
+
+        const midpoint = {
+          x: (pair.left.center.x + pair.right.center.x) / 2,
+          y: (pair.left.center.y + pair.right.center.y) / 2
+        };
+
+        targetPosition.copy(
+          screenPointToWorld(videoPointToScreen(midpoint))
+        );
+        sphere.position.lerp(targetPosition, movementSmoothing);
+
+        const leftScreen = videoPointToScreen(pair.left.center);
+        const rightScreen = videoPointToScreen(pair.right.center);
+        const currentHandDistance = Math.hypot(
+          rightScreen.x - leftScreen.x,
+          rightScreen.y - leftScreen.y
+        );
+
+        if (initialHandDistance && initialHandDistance > 0) {
+          const scaleRatio = currentHandDistance / initialHandDistance;
+          const newScale = THREE.MathUtils.clamp(
+            initialSphereScale * scaleRatio,
+            minSphereScale,
+            maxSphereScale
+          );
+          sphere.scale.setScalar(newScale);
+        }
+
+        interactionStatus.textContent = "objeto segurado";
+        setMessage("Objeto segurado: afaste ou aproxime as mãos para redimensionar.");
+        return;
+      }
+
+      if (!pair.left.pinching || !pair.right.pinching) {
+        interactionStatus.textContent = "objeto livre";
+        setMessage("Faça pinça com as duas mãos para pegar.");
+        return;
+      }
+
+      if (pairIsOnOppositeSides(pair)) {
+        isHeld = true;
+
+        const leftScreen = videoPointToScreen(pair.left.center);
+        const rightScreen = videoPointToScreen(pair.right.center);
+        initialHandDistance = Math.hypot(
+          rightScreen.x - leftScreen.x,
+          rightScreen.y - leftScreen.y
+        );
+        initialSphereScale = sphere.scale.x;
+
+        interactionStatus.textContent = "objeto segurado";
+        setMessage("Objeto segurado: afaste ou aproxime as mãos para redimensionar.");
+      } else {
+        interactionStatus.textContent = "pinças detectadas";
+        setMessage("Aproxime as mãos do objeto, uma de cada lado.");
+      }
+    }
+
+    async function processFrames() {
+      if (
+        handLandmarker &&
+        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+        video.currentTime !== lastVideoTime
+      ) {
+        lastVideoTime = video.currentTime;
+
+        const result = handLandmarker.detectForVideo(
+          video,
+          performance.now()
+        );
+        drawHands(result);
+      }
+
+      requestAnimationFrame(processFrames);
+    }
+
+    async function start() {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("A câmera requer HTTPS ou localhost.");
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 24, max: 30 }
+          }
+        });
+
+        video.srcObject = stream;
+        await video.play();
+        cameraStatus.textContent = "ativa";
+
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+        );
+
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "CPU"
+          },
+          runningMode: "VIDEO",
+          numHands: 2,
+          minHandDetectionConfidence: 0.55,
+          minHandPresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5
+        });
+
+        setMessage("Modelo carregado. Aproxime as mãos da esfera.");
+        processFrames();
+      } catch (error) {
+        console.error(error);
+        cameraStatus.textContent = "erro";
+        setMessage("Falha ao iniciar. Confira a câmera, HTTPS e o Console.");
+      }
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      if (!isHeld) {
+        sphere.rotation.y += 0.008;
+        sphere.rotation.x += 0.003;
+      }
+
+      renderer.render(scene, camera3D);
+    }
+
+    window.addEventListener("resize", resize);
+
+    resize();
+    animate();
+    start();
+  </script>
+</body>
+</html>
