@@ -77,7 +77,7 @@
       Sensibilidade da pinça:
       <input id="pinchSensitivity" type="range" min="0.20" max="0.60" step="0.01" value="0.35">
     </div>
-    <div id="message">Mostre uma palma aberta para levantar a esfera.</div>
+    <div id="message">Mostre uma palma aberta ou toque na esfera com o indicador.</div>
   </div>
 
   <script type="module">
@@ -144,11 +144,25 @@
     let initialHandDistance = null;
     let initialSphereScale = 1;
 
+    let sphereVelocity = new THREE.Vector3();
+    let previousFingerPositions = new Map();
+    let lastTapTimes = new Map();
+    let physicsStarted = false;
+    let previousAnimationTime = 0;
+
     const targetPosition = new THREE.Vector3();
     const movementSmoothing = 0.3;
     const minSphereScale = 0.45;
     const maxSphereScale = 2.2;
     const palmLiftOffsetPixels = 90;
+
+    const gravity = 0.012;
+    const bounceDamping = 0.72;
+    const floorBounceLimit = -1.75;
+
+    const tapImpulseStrength = 0.16;
+    const maximumTapSpeed = 0.22;
+    const tapFriction = 0.92;
 
     function setMessage(text) {
       if (lastMessage !== text) {
@@ -177,8 +191,7 @@
       return Math.hypot(a.x - b.x, a.y - b.y);
     }
 
-    // A imagem da câmera está espelhada; os pontos também são invertidos
-    // para permanecerem alinhados com a imagem.
+    // Espelha as coordenadas dos pontos para alinhá-las à imagem espelhada.
     function videoPointToScreen(point) {
       const videoWidth = video.videoWidth;
       const videoHeight = video.videoHeight;
@@ -242,13 +255,100 @@
       const palmSize = Math.max(distance(landmarks[0], landmarks[9]), 0.001);
       const fingertipIndices = [8, 12, 16, 20];
 
-      // Considera a mão aberta se pelo menos três dedos estiverem
-      // suficientemente afastados do pulso, em relação ao tamanho da palma.
       const extendedFingers = fingertipIndices.filter(index => {
         return distance(landmarks[index], wrist) / palmSize > 1.35;
       }).length;
 
       return extendedFingers >= 3;
+    }
+
+    function isValidHand(landmarks) {
+      if (!Array.isArray(landmarks) || landmarks.length < 21) {
+        return false;
+      }
+
+      const pointsAreValid = landmarks.every(point =>
+        Number.isFinite(point.x) &&
+        Number.isFinite(point.y) &&
+        point.x >= 0 &&
+        point.x <= 1 &&
+        point.y >= 0 &&
+        point.y <= 1
+      );
+
+      if (!pointsAreValid) {
+        return false;
+      }
+
+      const palmSize = distance(landmarks[0], landmarks[9]);
+      return palmSize > 0.025 && palmSize < 0.5;
+    }
+
+    function handleFingerTaps(landmarksList, handednesses) {
+      const activeHands = new Set();
+
+      landmarksList.forEach((landmarks, handIndex) => {
+        const label =
+          handednesses[handIndex]?.[0]?.categoryName || `hand-${handIndex}`;
+
+        const fingerScreen = videoPointToScreen(landmarks[8]);
+        const fingerWorld = screenPointToWorld(fingerScreen);
+        const previous = previousFingerPositions.get(label);
+        const now = performance.now();
+
+        activeHands.add(label);
+
+        if (previous && !isHeldByPinches && !isHeldByPalm) {
+          const contactDistance = sphere.scale.x * 0.8 + 0.10;
+          const distanceToSphere = Math.hypot(
+            fingerWorld.x - sphere.position.x,
+            fingerWorld.y - sphere.position.y
+          );
+
+          const previousDistance = previous.distanceTo(sphere.position);
+          const wasOutside = previousDistance > contactDistance;
+          const cooldownPassed =
+            now - (lastTapTimes.get(label) || 0) > 500;
+
+          if (
+            distanceToSphere < contactDistance &&
+            wasOutside &&
+            cooldownPassed
+          ) {
+            const movement = fingerWorld.clone().sub(previous);
+            movement.z = 0;
+
+            if (movement.length() > maximumTapSpeed) {
+              movement.setLength(maximumTapSpeed);
+            }
+
+            if (movement.length() < 0.015) {
+              movement.set(
+                fingerWorld.x - sphere.position.x,
+                fingerWorld.y - sphere.position.y,
+                0
+              );
+
+              if (movement.length() > 0) {
+                movement.setLength(0.04);
+              }
+            }
+
+            sphereVelocity.addScaledVector(movement, tapImpulseStrength);
+            physicsStarted = true;
+            lastTapTimes.set(label, now);
+            setMessage("Toque detectado: a esfera foi empurrada suavemente.");
+          }
+        }
+
+        previousFingerPositions.set(label, fingerWorld);
+      });
+
+      for (const label of previousFingerPositions.keys()) {
+        if (!activeHands.has(label)) {
+          previousFingerPositions.delete(label);
+        }
+      }
     }
 
     function drawHands(result) {
@@ -257,10 +357,20 @@
 
       drawing.clearRect(0, 0, width, height);
 
-      const landmarksList = result.landmarks || [];
-      const handednesses = result.handednesses || [];
-      currentHands = [];
+      const rawLandmarks = result.landmarks || [];
+      const rawHandednesses = result.handednesses || [];
 
+      // Descarta resultados inválidos antes de usá-los na interação.
+      const validHands = rawLandmarks
+        .map((landmarks, index) => ({ landmarks, index }))
+        .filter(({ landmarks }) => isValidHand(landmarks));
+
+      const landmarksList = validHands.map(hand => hand.landmarks);
+      const handednesses = validHands.map(
+        hand => rawHandednesses[hand.index]
+      );
+
+      currentHands = [];
       let leftState = "não detectada";
       let rightState = "não detectada";
 
@@ -338,6 +448,7 @@
       rightStatus.textContent = rightState;
 
       updateInteraction();
+      handleFingerTaps(landmarksList, handednesses);
     }
 
     function findPair() {
@@ -389,7 +500,6 @@
     function moveSphereToPalm(hand) {
       const palmScreen = videoPointToScreen(hand.center);
 
-      // Posiciona a esfera visualmente acima do centro da palma.
       const sphereScreen = {
         x: palmScreen.x,
         y: palmScreen.y - palmLiftOffsetPixels
@@ -402,8 +512,6 @@
     function updateInteraction() {
       const pair = findPair();
 
-      // O controle por duas pinças tem prioridade se as duas mãos estiverem
-      // fazendo pinça.
       if (pair && pair.left.pinching && pair.right.pinching) {
         if (isHeldByPalm) {
           isHeldByPalm = false;
@@ -411,6 +519,7 @@
 
         if (!isHeldByPinches && pairIsOnOppositeSides(pair)) {
           isHeldByPinches = true;
+          sphereVelocity.set(0, 0, 0);
 
           const leftScreen = videoPointToScreen(pair.left.center);
           const rightScreen = videoPointToScreen(pair.right.center);
@@ -460,18 +569,16 @@
         return;
       }
 
-      // Se estiver sendo segurada pelas pinças, solta quando qualquer
-      // uma das duas deixar de fazer pinça.
       if (isHeldByPinches) {
         releaseSphere();
         return;
       }
 
-      // Uma palma aberta pode levantar e acompanhar a esfera.
       const openPalmHand = currentHands.find(hand => hand.openPalm);
 
       if (openPalmHand) {
         isHeldByPalm = true;
+        sphereVelocity.set(0, 0, 0);
         moveSphereToPalm(openPalmHand);
         interactionStatus.textContent = "esfera levantada pela palma";
         setMessage("Palma aberta detectada: mova a mão para carregar a esfera.");
@@ -486,13 +593,45 @@
       if (currentHands.length === 0) {
         interactionStatus.textContent = "aguardando mão";
         if (performance.now() - lastReleaseTime > 1200) {
-          setMessage("Mostre uma palma aberta para levantar a esfera.");
+          setMessage("Mostre uma palma aberta ou toque na esfera com o indicador.");
         }
         return;
       }
 
       interactionStatus.textContent = "objeto livre";
-      setMessage("Abra a palma para levantar ou faça duas pinças para pegar.");
+      setMessage("Toque na esfera com a ponta do indicador para empurrá-la.");
+    }
+
+    function updatePhysics(deltaFrames) {
+      if (!physicsStarted || isHeldByPinches || isHeldByPalm) {
+        return;
+      }
+
+      sphereVelocity.y -= gravity * deltaFrames;
+      sphere.position.addScaledVector(sphereVelocity, deltaFrames);
+
+      const friction = Math.pow(tapFriction, deltaFrames);
+      sphereVelocity.multiplyScalar(friction);
+
+      const floorY = floorBounceLimit + sphere.scale.x * 0.8;
+
+      if (sphere.position.y < floorY) {
+        sphere.position.y = floorY;
+        sphereVelocity.y = Math.abs(sphereVelocity.y) * bounceDamping;
+        sphereVelocity.x *= 0.88;
+
+        if (sphereVelocity.y < 0.025) {
+          sphereVelocity.y = 0;
+        }
+      }
+
+      if (Math.abs(sphereVelocity.x) < 0.001) {
+        sphereVelocity.x = 0;
+      }
+
+      if (Math.abs(sphereVelocity.y) < 0.001) {
+        sphereVelocity.y = 0;
+      }
     }
 
     async function processFrames() {
@@ -523,7 +662,7 @@
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: false,
           video: {
-            facingMode: { ideal: "environment" },
+            facingMode: { ideal: "user" },
             width: { ideal: 640 },
             height: { ideal: 480 },
             frameRate: { ideal: 24, max: 30 }
@@ -546,12 +685,12 @@
           },
           runningMode: "VIDEO",
           numHands: 2,
-          minHandDetectionConfidence: 0.55,
-          minHandPresenceConfidence: 0.5,
+          minHandDetectionConfidence: 0.7,
+          minHandPresenceConfidence: 0.7,
           minTrackingConfidence: 0.5
         });
 
-        setMessage("Modelo carregado. Mostre uma palma aberta.");
+        setMessage("Modelo carregado. Toque na esfera com o indicador.");
         processFrames();
       } catch (error) {
         console.error(error);
@@ -560,12 +699,20 @@
       }
     }
 
-    function animate() {
+    function animate(time) {
       requestAnimationFrame(animate);
 
+      const deltaFrames = previousAnimationTime
+        ? Math.min((time - previousAnimationTime) / 16.67, 2)
+        : 1;
+
+      previousAnimationTime = time;
+
+      updatePhysics(deltaFrames);
+
       if (!isHeldByPinches && !isHeldByPalm) {
-        sphere.rotation.y += 0.008;
-        sphere.rotation.x += 0.003;
+        sphere.rotation.y += 0.008 * deltaFrames;
+        sphere.rotation.x += 0.003 * deltaFrames;
       }
 
       renderer.render(scene, camera3D);
@@ -574,7 +721,7 @@
     window.addEventListener("resize", resize);
 
     resize();
-    animate();
+    requestAnimationFrame(animate);
     start();
   </script>
 </body>
